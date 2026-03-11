@@ -6,6 +6,11 @@ use pyo3::prelude::*;
 /// import the module.
 #[pymodule]
 mod _core {
+    use std::collections::hash_map::DefaultHasher;
+    use std::cmp::Ordering;
+    use std::hash::{Hash, Hasher};
+
+    use pyo3::class::basic::CompareOp;
     use pyo3::{exceptions::PyValueError, prelude::*, types::PyTuple};
 
     #[derive(Clone, Copy)]
@@ -23,6 +28,78 @@ mod _core {
                 Self::Rc => "rc",
             }
         }
+
+        fn rank(self) -> u8 {
+            match self {
+                Self::A => 0,
+                Self::B => 1,
+                Self::Rc => 2,
+            }
+        }
+    }
+
+    #[derive(Clone, Eq, PartialEq, Hash)]
+    enum LocalSegment {
+        Alpha(String),
+        Numeric(u64),
+    }
+
+    impl Ord for LocalSegment {
+        fn cmp(&self, other: &Self) -> Ordering {
+            match (self, other) {
+                (Self::Numeric(left), Self::Numeric(right)) => left.cmp(right),
+                (Self::Alpha(left), Self::Alpha(right)) => left.cmp(right),
+                // PEP 440: lexicographic local segments sort before numeric segments.
+                (Self::Alpha(_), Self::Numeric(_)) => Ordering::Less,
+                (Self::Numeric(_), Self::Alpha(_)) => Ordering::Greater,
+            }
+        }
+    }
+
+    impl PartialOrd for LocalSegment {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+    enum PreKey {
+        NegInf,
+        Value(u8, u64),
+        Inf,
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+    enum PostKey {
+        NegInf,
+        Value(u64),
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+    enum DevKey {
+        Value(u64),
+        Inf,
+    }
+
+    fn trim_release(release: &[u64]) -> &[u64] {
+        let mut end = release.len();
+        while end > 0 && release[end - 1] == 0 {
+            end -= 1;
+        }
+        &release[..end]
+    }
+
+    fn parse_local_segments(local: &str) -> Vec<LocalSegment> {
+        local
+            .split('.')
+            .map(|part| {
+                if part.bytes().all(|b| b.is_ascii_digit()) {
+                    LocalSegment::Numeric(part.parse::<u64>().unwrap_or(u64::MAX))
+                } else {
+                    LocalSegment::Alpha(part.to_string())
+                }
+            })
+            .collect()
     }
 
     const PRE_LABELS: [(&[u8], PreTag); 8] = [
@@ -104,6 +181,75 @@ mod _core {
         post_num: Option<u64>,
         dev_num: Option<u64>,
         local: Option<String>,
+    }
+
+    impl Version {
+        fn pre_key(&self) -> PreKey {
+            if self.pre_tag.is_none() && self.post_num.is_none() && self.dev_num.is_some() {
+                return PreKey::NegInf;
+            }
+
+            match self.pre_tag {
+                Some(tag) => PreKey::Value(tag.rank(), self.pre_num.unwrap_or(0)),
+                None => PreKey::Inf,
+            }
+        }
+
+        fn post_key(&self) -> PostKey {
+            self.post_num.map_or(PostKey::NegInf, PostKey::Value)
+        }
+
+        fn dev_key(&self) -> DevKey {
+            self.dev_num.map_or(DevKey::Inf, DevKey::Value)
+        }
+
+        fn cmp_local(&self, other: &Self) -> Ordering {
+            match (&self.local, &other.local) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(left), Some(right)) => {
+                    let left_parts = parse_local_segments(left);
+                    let right_parts = parse_local_segments(right);
+                    for (l, r) in left_parts.iter().zip(right_parts.iter()) {
+                        let cmp = l.cmp(r);
+                        if cmp != Ordering::Equal {
+                            return cmp;
+                        }
+                    }
+                    left_parts.len().cmp(&right_parts.len())
+                }
+            }
+        }
+
+        fn cmp_version(&self, other: &Self) -> Ordering {
+            let epoch_cmp = self.epoch.cmp(&other.epoch);
+            if epoch_cmp != Ordering::Equal {
+                return epoch_cmp;
+            }
+
+            let release_cmp = trim_release(&self.release).cmp(trim_release(&other.release));
+            if release_cmp != Ordering::Equal {
+                return release_cmp;
+            }
+
+            let pre_cmp = self.pre_key().cmp(&other.pre_key());
+            if pre_cmp != Ordering::Equal {
+                return pre_cmp;
+            }
+
+            let post_cmp = self.post_key().cmp(&other.post_key());
+            if post_cmp != Ordering::Equal {
+                return post_cmp;
+            }
+
+            let dev_cmp = self.dev_key().cmp(&other.dev_key());
+            if dev_cmp != Ordering::Equal {
+                return dev_cmp;
+            }
+
+            self.cmp_local(other)
+        }
     }
 
     #[pymethods]
@@ -361,6 +507,37 @@ mod _core {
 
         pub fn __repr__(&self) -> String {
             format!("<Version('{}')>", self.normalized)
+        }
+
+        pub fn __richcmp__(&self, other: &Self, op: CompareOp) -> bool {
+            let cmp = self.cmp_version(other);
+            match op {
+                CompareOp::Lt => cmp == Ordering::Less,
+                CompareOp::Le => cmp != Ordering::Greater,
+                CompareOp::Eq => cmp == Ordering::Equal,
+                CompareOp::Ne => cmp != Ordering::Equal,
+                CompareOp::Gt => cmp == Ordering::Greater,
+                CompareOp::Ge => cmp != Ordering::Less,
+            }
+        }
+
+        pub fn __hash__(&self) -> isize {
+            let mut hasher = DefaultHasher::new();
+            self.epoch.hash(&mut hasher);
+            trim_release(&self.release).hash(&mut hasher);
+            self.pre_key().hash(&mut hasher);
+            self.post_key().hash(&mut hasher);
+            self.dev_key().hash(&mut hasher);
+
+            match &self.local {
+                None => 0u8.hash(&mut hasher),
+                Some(local) => {
+                    1u8.hash(&mut hasher);
+                    parse_local_segments(local).hash(&mut hasher);
+                }
+            }
+
+            hasher.finish() as isize
         }
     }
 }
